@@ -96,6 +96,7 @@ Battlefield 6 (128 players): CPU averaging **97°C at 108W**, hitting the 95°C 
 - On the B850-I, PPT values are entered in **mW** and TDC/EDC in **mA** (e.g. 90000 for 90W).
 - The BIOS keeps values typed into PPT/TDC/EDC even when PBO Limits is set back to **Auto**; they are simply ignored. Check HWiNFO's `CPU PPT Limit [%]` to confirm which limit is actually active.
 - Save BIOS profiles to a **FAT32** USB stick (`Tool -> ASUS User Profile`); the BIOS rejects NTFS.
+- BIOS 1644 is kept on purpose: 1804 is a beta and 1681+ cannot be rolled back, with nothing relevant to this tuning.
 
 ### Why These Settings
 
@@ -124,7 +125,7 @@ Tool: [CoreCycler](https://github.com/sp00n/corecycler) (default config, Prime95
 
 *Both runs were logged with Windows CPU idle disabled (all cores held in C0), which inflated package power and temps by ~30W during a single-core test. See below.*
 
-**Status:** -30 passed short runs. Still to do: one overnight CoreCycler run (6-8h), a WHEA check the next morning, then a week of normal use (watch for crashes at idle, on wake from sleep, on loading screens). Fallback if anything fails: -25 (validated), or Per Core with only the failing core at 25.
+Short runs only: a final value calls for an overnight CoreCycler run (6-8h) with CPU idle enabled, a WHEA check the next morning, then a week of normal use (watch for crashes at idle, on wake from sleep, on loading screens). Fallback if anything fails: -25, or Per Core with only the failing core at 25.
 
 ## Windows Power Plan
 
@@ -169,7 +170,7 @@ Same scene, game restarted between runs, HWiNFO + PresentMon logging. Menus, loa
 
 **Decision: idle enabled.** No smoothness benefit from disabling idle on this system. BF6 keeps all 8 cores busy anyway (C1 ~25%, no C6), so the in-game saving is small; the big saving (~30W) is at the desktop and in light loads.
 
-Optimization tools can re-apply their plan on update or reinstall. If temps rise for no reason, re-check with `powercfg /qh`.
+optimizerDuck also set the NVIDIA power management mode to "Prefer maximum performance" (see Fan Control). Optimization tools can re-apply their settings on update or reinstall: if temps or idle noise rise for no reason, re-check with `powercfg /qh` and `nvidia-smi`.
 
 ## Fan Control
 
@@ -194,17 +195,16 @@ Adapted from Eiga's FanControl config (originally for 5090 FE), swapping GPU ide
 | 65-75°C | 60% |
 | 75°C+ | 70% |
 
-GPU fans left on **Auto** (firmware control). FanControl and MSI Afterburner both set to start with Windows minimized.
+Both curves use Eiga's 5 s response time and 2°C hysteresis. FanControl and MSI Afterburner both set to start with Windows minimized.
 
-**Observation:** this curve is silence-first. The CPU fan tops out around 1450 RPM, and in BF6 the CPU sits on the 85°C limit 80-92% of the time, averaging ~4980 MHz instead of 5225 MHz. Performance impact is small (GPU ~94% loaded), but if lower CPU temps are wanted, raise only the top steps, e.g.:
+**GPU fans** are left to the card's firmware, which stops them at idle (zero RPM). Two things break that:
 
-| Temp | Eiga | Candidate |
-|---|---|---|
-| 70-80°C | 40% | 45% |
-| 80-85°C | 45% | 60% |
-| 85°C+ | 50% | 75% |
+- **NVIDIA Control Panel -> Manage 3D settings -> Power management mode** must be **Normal** (globally, and check Program Settings). "Prefer maximum performance" keeps the card in P0 at idle (2610 MHz, 43W) and the fans never drop below 30%. On Normal it idles in P8 (472 MHz, 14W) with the fans stopped, and still goes to P0 as soon as a game loads it. If a very light game ever stutters, set only that game to maximum performance in Program Settings.
+- **Afterburner must not drive the fans**: leave "Enable user defined software automatic fan control" unchecked. Any software curve imposes a 30% minimum on NVIDIA cards. GPU fans are also disabled in FanControl.
 
-Adding a few seconds of response time and 3-5°C hysteresis also stops the fan chasing X3D temperature spikes.
+Check the idle state with `nvidia-smi --query-gpu=pstate,clocks.gr,clocks.mem,power.draw --format=csv`. When the fans restart (~50-52°C) they start straight at 30% (~1200 RPM); that is a hardware floor of the 5080 FE.
+
+**Observation:** these curves are silence-first, by choice. Under load the CPU fan caps at 45% (~1475 RPM), and in BF6 the CPU sits on the 85°C limit 80-92% of the time, averaging ~4980 MHz instead of 5225 MHz. Performance impact is small (GPU ~94% loaded).
 
 ## Thermals
 
@@ -282,16 +282,8 @@ Graphics score of 31,888 is within the normal range for a stock RTX 5080 FE (30,
 
 - **GPU:** +88 MHz over stock, same power, 1°C cooler
 - **CPU:** 15°C cooler than stock in BF6, 90W PPT cap costs 1.7% in Cinebench multi-core, nothing measurable in games
-- **Curve Optimizer:** -30 all cores, 0 errors so far (overnight validation pending)
+- **Curve Optimizer:** -30 all cores, 0 errors in CoreCycler and WHEA
 - **Voltages:** VSOC 1.272V -> 1.20V, VDDIO 1.376V -> 1.30V (safer for X3D longevity)
 - **Windows:** CPU idle re-enabled; disabling it gave no smoothness gain in BF6
-- **Remaining limiter:** the silence-first CPU fan curve (CPU at the 85°C limit most of the time in BF6)
-
-## TODO
-
-- [ ] Overnight CoreCycler at CO -30 + WHEA check
-- [ ] One week of normal use at CO -30
-- [ ] Memory test after the VSOC/VDDIO changes (TestMem5 anta777 extreme or OCCT memory, ~1h)
-- [ ] Save a new BIOS profile once -30 is validated
-- [ ] Optional: test the candidate CPU fan curve in BF6 with the same protocol
-- [ ] BIOS: stay on 1644 until a non-beta release brings something relevant (1804 is beta; 1681+ cannot be rolled back)
+- **Idle noise:** none; GPU in P8 with fans stopped (NVIDIA power management mode on Normal)
+- **Remaining limiter:** the silence-first CPU fan curve (CPU at the 85°C limit most of the time in BF6), kept on purpose

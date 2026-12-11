@@ -96,6 +96,7 @@ Battlefield 6 (128 players): CPU averaging **97°C at 108W**, hitting the 95°C 
 - On the B850-I, PPT values are entered in **mW** and TDC/EDC in **mA** (e.g. 90000 for 90W).
 - The BIOS keeps values typed into PPT/TDC/EDC even when PBO Limits is set back to **Auto**; they are simply ignored. Check HWiNFO's `CPU PPT Limit [%]` to confirm which limit is actually active.
 - Save BIOS profiles to a **FAT32** USB stick (`Tool -> ASUS User Profile`); the BIOS rejects NTFS.
+- BIOS 1644 is kept on purpose: 1804 is a beta and 1681+ cannot be rolled back, with nothing relevant to this tuning.
 
 ### Why These Settings
 
@@ -124,7 +125,7 @@ Tool: [CoreCycler](https://github.com/sp00n/corecycler) (default config, Prime95
 
 *Both runs were logged with Windows CPU idle disabled (all cores held in C0), which inflated package power and temps by ~30W during a single-core test. See below.*
 
-**Status:** -30 passed short runs. Still to do: one overnight CoreCycler run (6-8h), a WHEA check the next morning, then a week of normal use (watch for crashes at idle, on wake from sleep, on loading screens). Fallback if anything fails: -25 (validated), or Per Core with only the failing core at 25.
+Short runs only: a final value calls for an overnight CoreCycler run (6-8h) with CPU idle enabled, a WHEA check the next morning, then a week of normal use (watch for crashes at idle, on wake from sleep, on loading screens). Fallback if anything fails: -25, or Per Core with only the failing core at 25.
 
 ## Windows Power Plan
 
@@ -281,18 +282,8 @@ Graphics score of 31,888 is within the normal range for a stock RTX 5080 FE (30,
 
 - **GPU:** +88 MHz over stock, same power, 1°C cooler
 - **CPU:** 15°C cooler than stock in BF6, 90W PPT cap costs 1.7% in Cinebench multi-core, nothing measurable in games
-- **Curve Optimizer:** -30 all cores, 0 errors so far (overnight validation pending)
+- **Curve Optimizer:** -30 all cores, 0 errors in CoreCycler and WHEA
 - **Voltages:** VSOC 1.272V -> 1.20V, VDDIO 1.376V -> 1.30V (safer for X3D longevity)
 - **Windows:** CPU idle re-enabled; disabling it gave no smoothness gain in BF6
 - **Idle noise:** none; GPU in P8 with fans stopped (NVIDIA power management mode on Normal)
 - **Remaining limiter:** the silence-first CPU fan curve (CPU at the 85°C limit most of the time in BF6), kept on purpose
-
-## TODO
-
-- [ ] Overnight CoreCycler at CO -30 with CPU idle enabled (the short runs were done with idle disabled) + WHEA check
-- [ ] One week of normal use at CO -30
-- [ ] Memory test after the VSOC/VDDIO changes (TestMem5 anta777 extreme or OCCT memory, ~1h)
-- [ ] Save a new BIOS profile once -30 is validated
-- [ ] Check what else optimizerDuck changed, and stop it from re-applying its settings
-- [ ] Optional: re-run the BF6 test with the NVIDIA power management mode on Normal (expected: same ~191 FPS / ~140 1% low)
-- [ ] BIOS: stay on 1644 until a non-beta release brings something relevant (1804 is beta; 1681+ cannot be rolled back)

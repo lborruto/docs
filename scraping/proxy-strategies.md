@@ -6,10 +6,10 @@ The proxy model is dictated by what the target's anti-bot layer binds trust to: 
 
 | | Rotating per request | Sticky per session | Sticky per cookie set |
 |--|---------------------|--------------------|-----------------------|
-| **Exit IP** | New IP every request | One IP for the life of a warm session (1–2 h) | One IP for the life of one clearance cookie set (25–30 min) |
-| **Trust anchor** | None -- the exit IP's reputation is judged on every request | Session cookies that accumulate trust through navigation | A challenge cookie bound to the IP that solved it |
-| **Typical protection** | Reputation-scored edges without an IP-bound cookie | Bot managers that score session history (Akamai-style) | Challenge pages whose clearance cookie is IP-bound (Cloudflare) |
-| **Failure mode of the wrong model** | Sticky pins you to one flagged IP and blocks cascade | Rotating throws away the trust the session earned | Rotating 403s on every fetch; a single fixed IP hits per-IP rate limits |
+| **Exit IP** | New IP every request | One IP for the life of one browser session (a few minutes, about a dozen pages) | One IP for the life of one clearance cookie set (25–30 min) |
+| **Trust anchor** | None -- the exit IP's reputation is judged on every request | The browser session itself: all of its requests leave from one address | A challenge cookie bound to the IP that solved it |
+| **Typical protection** | Reputation-scored edges without an IP-bound cookie | Bot managers in front of pages read by a real browser (Akamai-style) | Challenge pages whose clearance cookie is IP-bound (Cloudflare) |
+| **Failure mode of the wrong model** | Sticky pins you to one flagged IP and blocks cascade | Rotating changes the address in the middle of a browser session | Rotating 403s on every fetch; a single fixed IP hits per-IP rate limits |
 | **Cost model** | Per GB (~$1–3/GB residential) | Per GB, plus provider sticky fee if any | Per GB |
 
 The provider is the same in all three cases -- a rotating residential gateway with a sticky-session modifier. Only the way session IDs are assigned changes.
@@ -34,29 +34,29 @@ Measured against a reputation-scored Cloudflare Enterprise edge, with one cookie
 
 ### 2. Sticky per session
 
-Use when the bot manager scores session history. A session that has done a couple of legitimate-looking page loads (homepage, then a category page) carries `bm_sv`/`ak_bmsc`-style cookies that dominate the score afterwards -- as long as the IP does not change under it.
+Use when the pages are read by a real browser. Every request of one browser session leaves from the same exit, and the next session takes a new one. The exit lives as long as the session, a few minutes and about a dozen pages, not hours.
 
 ```python
 import uuid
 
-def sticky_proxy(base_user, password, host, port, sessttl_min):
-    """Random session id -> the provider keeps the same exit IP for sessttl_min minutes."""
+def sticky_proxy(base_user, password, host, port):
+    """One random id per session: the gateway keeps the same exit IP for that id."""
     sid = uuid.uuid4().hex[:12]
-    return f"http://{base_user};sessid.{sid};sessttl.{sessttl_min}:{password}@{host}:{port}"
+    return f"http://{base_user}-session-{sid}:{password}@{host}:{port}"
 
-proxy = sticky_proxy("user", "pw", "gate.provider.com", 823, sessttl_min=120)
-session = CurlSession(impersonate="chrome", proxy=proxy)
-session.get("https://target.example.com/")          # warm-up 1: homepage cookies
-session.get("https://target.example.com/category")  # warm-up 2: session trust
-# ... the session then serves its request budget (about 12 requests) before retirement
+proxy = sticky_proxy("user", "pw", "gate.provider.com", 8000)
+browser = start_browser(proxy=proxy)      # one browser session = one exit
+browser.open("https://target.example.com/search?q=test")
+# ... the session reads about 12 pages, then it is closed and the next one takes a new id
 ```
 
 Operating rules:
 
-- **Align the sticky window with the pool's session TTL.** If the pool retires a session after 2 hours, ask the provider for a 2-hour sticky window. A sticky window shorter than the session TTL rotates the IP under a live cookie jar, which is the failure the model is meant to avoid. Verify the provider actually honours the value you request; some gateways silently cap it.
-- **Retire by request count as well as age.** An unvalidated session gets blocked around its 19th–20th request; retiring at about 12 leaves margin for multi-request legs and concurrent workers. Add ±20 % jitter on the TTL so a fleet restart does not expire every session at once.
-- **A sticky IP that returned a 403 is not reused within the hour.** Per-IP scores do not recover immediately, and hammering a flagged IP worsens the cluster signal for the same fingerprint + ASN.
-- IP reputation is paid once, at session mint, and amortised over the session's requests. That is why a cheap pool with a 30–50 % cold-mint success rate still delivers 95 %+ sustained throughput behind a warm pool: failed mints are retried by the maintainer and never reach the caller.
+- **One id per session, a new id for the next one.** Verify the gateway once with an IP-echo page: six consecutive ids returned six distinct residential addresses on four different operators, and each id kept its address.
+- **Put a small forwarder between the browser and the gateway.** It allows the target's own hosts and refuses everything else, so the browser's background traffic (updates, safe-browsing lists) never reaches the paid gateway. The target's static-asset host goes direct from the server; only pages go through the proxy. The forwarder counts the bytes it relays, which gives the real proxy usage of each run.
+- **A refused exit is dropped, never retried.** An exit refused on its first page stays refused; the next session takes a new id.
+- **Tell an isolated refusal from an episode.** In normal hours about one new session in ten is refused on its first page, and the next exit passes. During an episode, which can last hours, nearly every new session is refused whatever the exit, and changing exits only spends data. The run therefore stops early: before it has read any page, two refusals in a row end it and the next scheduled run tries again; once a page has been read, the limit is six in a row.
+- **Count refusals as a cost.** A refused first page still downloads about 225 kB, most of it the protection's own script. A fully refused hourly run cost about 1.4 MB with a limit of six and costs 0.4–0.5 MB with the early stop.
 
 ### 3. Sticky per cookie set
 
@@ -66,7 +66,7 @@ Use when the challenge cookie only validates from the IP that solved it. The inv
 import time
 
 def mint_cookie_set(solver, target_url):
-    proxy = sticky_proxy("user", "pw", "gate.provider.com", 823, sessttl_min=30)
+    proxy = sticky_proxy("user", "pw", "gate.provider.com", 8000)
     cookies = solver.solve(target_url, proxy=proxy)     # solved ON the sticky exit
     return {"cookies": cookies, "proxy": proxy, "expires_at": time.time() + 25 * 60}
 
@@ -96,7 +96,7 @@ def solver_proxy_headers(proxy_url):
     proto, _, user = creds.rpartition("://")
     return {
         "X-Proxy-Server": f"{proto}://{host}",
-        "X-Proxy-Username": user,      # keeps ";sessid.X;sessttl.N" intact
+        "X-Proxy-Username": user,      # keeps the session id intact
         "X-Proxy-Password": password,
     }
 ```
@@ -110,7 +110,7 @@ Solver retries: rotate to a fresh sticky exit on each attempt (a proxy gateway e
 | Observation | Model |
 |-------------|-------|
 | Fresh cookies fetched from a different IP than the one that solved them return 403, while the same cookies on the solving IP return 200 | Sticky per cookie set |
-| A cold session gets challenged or blocked but the same session passes after a homepage + category warm-up, and keeps passing while the IP holds | Sticky per session |
+| The pages only render in a real browser, and a session's requests must all come from one address | Sticky per session |
 | Blocks look random, clear on an immediate retry, and correlate with the exit IP rather than with the cookies | Rotating per request |
 | The same IP returns 429 after a burst although the cookies are valid | Add IP diversity: more sticky sessions or rotate, never a single fixed IP |
 
@@ -121,14 +121,14 @@ Test the first row explicitly before building anything: solve once, replay throu
 Rotating residential gateways expose stickiness through the username or the port. Syntax varies by provider:
 
 - **Username modifiers** -- `user;sessid.X;sessttl.N` (N in minutes, semicolon-delimited). The gateway pins the exit IP to the session id for N minutes. Check the maximum honoured on the port you use; some gateways accept values well above the documented default (120 minutes has been verified on a gateway documenting 30).
-- **Session parameters in the username** -- `user-session-RANDOM-sessionduration-N`, one sticky IP per session id.
+- **Session id in the username** -- `user-session-RANDOM`, one sticky IP per session id. Some gateways accept only letters and digits in the id, up to a fixed length: strip separators before sending it, and expect an opaque tunnel error (a 500 on CONNECT) when the syntax of another provider is used.
 - **Per-port stickiness** -- a dedicated port range where each port is one sticky IP for its lifetime.
 
 Use a random session id for within-process stickiness; use a deterministic one (for example a hash of an account id) when several processes must share one IP for the same identity.
 
 ## Pool Hygiene
 
-Whichever sticky model applies, the sessions live in a Redis-backed warm pool that a background maintainer keeps at a target size. The rules that keep it healthy:
+Cookie sets (model 3) live in a Redis-backed warm pool that a background maintainer keeps at a target size. Browser sessions (model 2) are not pooled: each one is opened when a run needs it and closed after its pages. The rules that keep the cookie pool healthy:
 
 - **Checkout drains stale entries in a bounded loop.** A checkout that pops one stale entry and gives up returns nothing under load: stale sessions accumulate at the head of the list while fresh ones sit at the tail. Loop up to the list length at call time and return the first fresh entry.
 - **TTL jitter** (±20 %) so a boot burst does not expire the whole pool at once.
@@ -167,10 +167,12 @@ Residential proxies bill wire bytes, and the response is already compressed on t
 
 - Ask for the largest page size the target allows -- twice the listings per page is roughly 15 % fewer bytes per listing and half the requests.
 - Sweep incrementally with a recency sort and a cursor plus a small margin (one day when dates are day-granular); reserve exhaustive sweeps (price buckets, deep pagination) for one-time backfills.
-- Abort warm-up downloads early: session cookies arrive in the response headers, so stream the warm-up page and stop after ~64 KB (about 150 KB on the wire instead of 1–2 MB).
-- Skip a synthetic warm-up step when a real request is waiting and can serve as the second navigation.
+- With a browser, turn images off and keep static assets off the proxy: the page HTML is what has to come through the paid exit.
+- Count bytes at your own forwarder, per run. A provider's dashboard gives a balance, not which job spent it.
 
-Order of magnitude: an hourly sweep of ~330 pages is ~70 MB per run, ~1.7 GB per day at $1/GB; dropping redundant bucket passes and doubling the page size cut it by about 60 %.
+Measured per page through a browser session: a listing page is about 127 kB, a refused first page about 225 kB. An hourly sweep of the sold listings of three card games is about 14 MB per run, roughly 10 GB per month. For a challenge solver that drives a whole browser, an egress filter that only lets the target's hosts through brings one solve from 6–10 MB down to about 0.5 MB.
+
+Refusals belong in the estimate. A one-time backfill of 58,000 listing pages was estimated at 127 kB per page; with refused sessions counted it came out near 250 kB per page.
 
 ## Where You Test From Matters
 
@@ -178,7 +180,7 @@ Gateways hand out different exit cohorts depending on the source IP that authent
 
 ## Evaluating a Provider
 
-Benchmark before integrating: throwaway scripts run from the deployment host, measuring cold-mint success (how often a warm-up produces a usable session) and sustained success (warm-session requests over an hour). Providers cluster into tiers by mint success on the strongest bot managers -- cheap tiers ($1–2/GB) around 30–50 %, mid tiers ($2–5/GB) 50–80 %, premium tiers ($4–10/GB, KYC and minimum spend) 80–95 %. Behind a warm pool the cheap tier reaches the same sustained rate as the premium one, because failed mints are absorbed by the maintainer; premium is worth paying for only when there is no pool or cold mints are the bottleneck. Keep the candidate out of the codebase until the decision is made, and delete any credentials left on test hosts.
+Benchmark before integrating: throwaway scripts run from the deployment host, measuring how often a new session passes its first page and how many pages a session reads before it is refused. Measure over several days and alternate the candidates in the same minutes: when the target goes through a refusal episode, every provider, browser and exit fails together, and a one-evening comparison says more about the target than about the provider. Keep the candidate out of the codebase until the decision is made, and delete any credentials left on test hosts.
 
 ## The French ISP Proxy Problem
 

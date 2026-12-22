@@ -1,396 +1,240 @@
-# Bypassing Akamai Bot Manager with curl_cffi
+# Bypassing Akamai Bot Manager with a Real Browser
 
-How to scrape Akamai-protected pages using browser TLS impersonation and a pool of pre-warmed sessions — without a headless browser.
+How to read Akamai-protected search pages at a steady hourly rate: a plain Chrome that passes the challenge script, pages read with in-tab fetches, and a browser identity (system and Chrome version) that rotates when the target starts refusing it and always matches the proxy exit it leaves through.
 
 ## What Akamai Detects
 
-Akamai Bot Manager scores requests on a 0–100 scale starting with the very first request. The score combines signals from three gates: protocol-level fingerprint, IP/session reputation, and request pattern. Documentation often presents these as co-equal "all three must pass" requirements, but in practice **session trust dominates once you have a warm cookie jar** — a session that has built up a bot-manager cookie history through legitimate-looking navigation rides through subsequent requests largely independent of the IP's baseline reputation. The warm-pool architecture below is what makes a cheap residential proxy viable on Premier targets.
+Akamai Bot Manager scores every request from the first one. Four things feed the score, and all four have to hold.
 
-### Gate 1 — Protocol-level fingerprint
+### 1. Protocol fingerprint
 
-- **JA3/JA4 TLS fingerprinting** — cipher suite ordering, TLS extensions (including post-quantum X25519MLKEM768 on recent Chrome), and ALPN sequence. Akamai matches the handshake against a database of known-good browser profiles.
-- **HTTP/2 fingerprint (Akamai format)** — concatenates `SETTINGS_LIST | WINDOW_UPDATE | PRIORITY_FRAMES | PSEUDO_HEADER_ORDER`. Each browser version has a stable string; any drift is a mismatch.
-- **Header order + Sec-CH-UA consistency** — the UA major version must match the highest `Sec-CH-UA` brand version; `Sec-CH-UA-Mobile: ?1` must imply a mobile UA; Firefox/Safari UAs must NOT send Sec-CH-UA at all (those headers are Chromium-only).
-- **Sec-Fetch-\* triad** — `Sec-Fetch-Site: none` for a typed URL, `same-origin`/`same-site`/`cross-site` for subsequent navigations.
+- **JA3/JA4 TLS fingerprint** — cipher order, extensions (including post-quantum X25519MLKEM768 on recent Chrome) and ALPN, matched against known browser profiles.
+- **HTTP/2 fingerprint** — `SETTINGS | WINDOW_UPDATE | PRIORITY | pseudo-header order`. Each browser version has a stable string.
+- **Header order and client hints** — the User-Agent major version must equal the `Sec-CH-UA` brand versions; `Sec-Fetch-*` must fit the navigation.
 
-### Gate 2 — IP / session reputation
+### 2. The challenge script
 
-Akamai operates Client Reputation, a global IP scoring system shared across all Akamai customers, but **session-level state accumulates trust on top of the IP baseline** and dominates the score for any request that already has a warm cookie jar.
+Protected pages ship a script that inspects the browser and reports back. On a hardened tenant, any client gets **one free page**, then 403 until that script has reported a real browser:
 
-- IP scoring still matters for the very first request from an unwarmed session: cheap residential pools carry shared abuse history that puts the first hit at a sub-zero baseline.
-- Once the session carries bot-manager cookies and has done a few legitimate-looking page loads, subsequent requests are scored predominantly on the session, not the IP.
-- This is why the warm pool turns a $1/GB residential proxy into 95%+ sustained success — you pay the IP-reputation cost once per session mint instead of once per request.
-- Reputation decays over a ~30-day rolling window; IPs burned today stay flagged for weeks, but session warming pulls future requests out of that penalty range.
-
-### The cookie names move
-
-The classic Akamai jar is `ak_bmsc`, `bm_sz`, `bm_sv` and `_abck`. Tenants also run newer schemes — `bm_s`, `bm_ss`, `bm_so`, sometimes alongside `__uzm*` signals from a second bot vendor — and a tenant can switch schemes overnight. Never hard-code one name as "the" session cookie:
-
-```python
-BOT_MANAGER_COOKIES = ('ak_bmsc', 'bm_sz', 'bm_sv', '_abck', 'bm_s', 'bm_ss', 'bm_so')
-
-if not any(name in session.cookies for name in BOT_MANAGER_COOKIES):
-    raise BurnedSessionError('no_bot_manager_cookie')
-```
-
-A mint gate that only knows the old names rejects every healthy session the morning after a scheme change: the pool drains at TTL and cannot refill while the target is answering 200 to everything. Keep the old names for partial rollouts, add the new ones, and snapshot the whole jar by name rather than a fixed triple so the new cookies flow through untouched.
-
-### Gate 3 — Request pattern (velocity + clustering)
-
-Akamai aggregates request counts across multiple keys, **not per-IP alone**:
-
-- ASN (autonomous system number) — all proxy provider exits share one ASN
-- TLS fingerprint hash — even with rotating IPs, the same JA3 from the same ASN clusters
-- URL template — 300 hits on the same search template in 5 minutes from one ASN trips the cluster threshold even if every individual IP is different.
-- Time-of-day — 24/7 patterns or daily-heartbeat patterns at the same UTC minute get flagged.
-
-Rotating IPs per request **does not defeat cluster detection** because the cluster key is multi-dimensional.
-
-## Real-World Success Rate Bands
-
-For a pure-HTTP scraper (curl_cffi + residential proxies, no JS execution):
-
-| Path type | Expected sustained rate |
+| Client | Result on a hardened search endpoint |
 |---|---|
-| Bot Manager Standard, no `_abck` validation | 85–95% with good config |
-| Bot Manager Premier with `_abck` validation, no sensor forgery | 50–80% |
-| Content Protector enabled (Akamai's 2024 scraper-specific product) | 30–60% |
+| HTTP client with TLS impersonation (curl_cffi), desktop targets | 3 to 5 pages an hour, whatever the cookies or the IP |
+| Same, mobile targets | 16 to 33 pages, then every target is refused for about an hour |
+| Chrome driven by Playwright, headless Firefox | fails the challenge most of the time |
+| Plain Chrome started with no automation switch | passes |
 
-Any documentation claiming "<5% block rate" is either outdated, run against unprotected paths, or measured before Akamai's recent rule updates. Large marketplaces running Premier + Content Protector are at the harder end of the range.
+A perfect TLS impersonation does not help: the client never runs the script. A browser driven through an automation framework runs it and fails it.
 
-The dominant variable for sustained success rate is **session warmth**, not IP pool quality or fingerprint freshness. A perfect TLS impersonation with a fresh, unwarmed session through a clean residential pool still bottoms out at 30–60% on a Premier target. The same fingerprint through the cheapest $1/GB residential, but riding a warm jar from a homepage→category warmup, sustains 95%+ on marketplace-tier traffic. Proxy quality matters for the cold mint; the pool architecture matters for everything after.
+### 3. The exit IP and its device
 
-## curl_cffi: Browser TLS Impersonation
+IP reputation matters, and so does the **system of the device behind the exit**. A browser that announces Windows through an exit that runs macOS is refused on its first page: on the same Windows exits, announcing Windows passed on 6 of 6 and announcing macOS on none. The exit device terminates the connection, so its system presumably shows in the network stack whatever the browser says.
 
-[curl_cffi](https://github.com/lexiforest/curl_cffi) is a Python binding for libcurl that impersonates real browsers at the TLS level. Setting `impersonate="chrome"` (the alias tracks the newest target the installed version ships) reproduces that Chrome version's exact:
+### 4. Volume per identity
 
-- TLS cipher suite ordering, extensions, GREASE values, signature algorithms
-- HTTP/2 SETTINGS frame values, WINDOW_UPDATE cadence, pseudo-header order
-- ALPN negotiation sequence
-- Sec-CH-UA, User-Agent, Accept, Accept-Encoding matching the impersonated version
+Requests are aggregated across keys wider than the IP: ASN, fingerprint, URL template, and **the announced browser version**. The version that carries a scraper's traffic comes to be refused on first pages, after ninety minutes to two hours under a heavy load, while other versions keep passing. Rotating the IP does nothing against that; rotating the identity does.
 
-```python
-from curl_cffi.requests import Session as CurlSession
-from curl_cffi.const import CurlOpt
-import random
+## The Browser
 
-_ACCEPT_LANGUAGES = [
-    "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
-    "fr-FR,fr;q=0.9,en-US;q=0.5,en;q=0.3",
-    "fr-FR,fr;q=0.9",
-]
-
-session = CurlSession(
-    impersonate="chrome",   # alias resolves to the latest installed target
-    timeout=15,
-    allow_redirects=True,
-    headers={"Accept-Language": random.choice(_ACCEPT_LANGUAGES)},
-    proxy="http://user;sessid.X;sessttl.120:pass@gate.provider.com:port",  # sticky, see below
-    curl_options={
-        CurlOpt.TCP_KEEPALIVE: 1,
-        CurlOpt.TCP_KEEPIDLE: 60,
-        CurlOpt.TCP_KEEPINTVL: 30,
-        CurlOpt.DNS_CACHE_TIMEOUT: 300,
-        CurlOpt.MAXCONNECTS: 10,
-        CurlOpt.PIPEWAIT: 1,            # HTTP/2 multiplexing
-        CurlOpt.CONNECTTIMEOUT_MS: 3000,
-        CurlOpt.IPRESOLVE: 1,           # IPv4-only — skip AAAA + Happy Eyeballs
-    },
-)
-
-resp = session.get("https://target.example.com/search?q=test")
-```
-
-The warm-up requests and every scrape served by a session must share **the same impersonate target, the same sticky exit IP and the same curl options**. Splitting any of them (Chrome handshake for the warm-up, Firefox for the scrape; one IP for the homepage, another for the search) breaks the session coherence the whole model relies on.
-
-### Picking the impersonate target
-
-Pinning an explicit version (`impersonate="chrome131"`) means the scraper's wire image only changes when the library is upgraded — convenient for stability but easy to forget. The alias follows the library.
-
-**The "best" impersonate target rotates over time.** Akamai's per-tenant ML auto-tunes its scoring; an impersonate that passed 100% last week may drop to 20% next week. Patterns observed in the field:
-
-- For commerce sites whose real-user base is desktop Chrome on Windows/macOS, `chrome` consistently outperforms `firefox` / `chrome_android` / `safari_ios`. Akamai's prior probability is "this endpoint should be served from Chrome desktop", so a Chrome fingerprint matches the legitimate baseline.
-- Mobile impersonations (`chrome_android`, `safari_ios`) work well on mobile-API endpoints but get flagged on desktop-oriented endpoints.
-- `firefox` often works well on tenants where Firefox usage is significant in the user base, but worse on French/UK e-commerce sites where Firefox share is single-digit percent.
-
-For sustained operation, run a small **probe** (20–30 requests across candidate impersonates against a cheap public path) whenever the success rate drifts, and pin the winner. Candidates worth probing:
+A real Chrome, started as a user would start it, inside a container:
 
 ```python
-CANDIDATES = [
-    "chrome",          # alias — latest stable Chrome
-    "chrome131",       # one version back, sometimes survives longer
-    "firefox",         # for tenants with significant Firefox user base
-    "chrome_android",  # mobile path
-    "safari_ios",      # mobile path
-]
+subprocess.Popen([
+    '/usr/bin/google-chrome-stable',
+    f'--remote-debugging-port={port}',
+    f'--user-data-dir={profile}',            # fresh profile per browser
+    '--no-first-run', '--no-default-browser-check',
+    '--no-sandbox', '--disable-dev-shm-usage',
+    '--accept-lang=fr-FR,fr,en-US,en',
+    '--window-size=1400,900',
+    '--blink-settings=imagesEnabled=false',
+    f'--proxy-server=http://127.0.0.1:{forwarder_port}',
+    'about:blank',
+], env={**os.environ, 'DISPLAY': ':99'})     # Xvfb, not --headless
 ```
 
-In an A/B against a large marketplace, a single pinned `chrome` target outperformed every rotation scheme tested. Pin the probe's winner; keep weighted sampling in the code for re-tuning, but do not rotate for the sake of rotating — a fleet of fingerprints from one ASN clusters just as well as one fingerprint.
+What matters:
 
-### What NOT to set manually
+- **No automation switch.** No `--enable-automation`, no `--headless`, no Playwright or Selenium. The browser runs headed on a virtual display (Xvfb).
+- **A minimal DevTools dialogue.** Only the commands needed: set cookies, override the announced identity, navigate once, evaluate a fetch. Never `Runtime.enable`, which the challenge script can observe.
+- **Google's stable Chrome**, not a distribution's Chromium, which lags several versions behind.
+- **A local forwarder as the proxy.** Chrome cannot take proxy credentials on the command line, and the forwarder does three more jobs: it holds the upstream address (one sticky exit per session), it lets only the target's hosts through, and it counts the bytes that go through the paid proxy. Static files go out directly, without the proxy.
 
-curl_cffi's `impersonate=` already handles `User-Agent`, `Sec-CH-UA`, `Sec-CH-UA-Mobile`, `Sec-CH-UA-Platform`, `Accept`, and `Accept-Encoding` for the impersonated browser. Overriding these breaks the fingerprint:
+One browser peaks around 1.4 GB of memory. Run it as its own service with a small HTTP API (`POST /fetch {url, session, cookies, proxy}`) so the scraper stays a plain HTTP client.
 
-- Wrong `Sec-CH-UA` version vs the UA's major version → strong bot signal.
-- Adding `Sec-CH-UA-Wow64: ?0` with `Sec-CH-UA-Platform: "macOS"` → contradictory (Wow64 is Windows-only).
-- Adding high-entropy hints (`Sec-CH-UA-Full-Version-List`, `Sec-CH-UA-Arch`, `Sec-CH-UA-Bitness`, `Sec-CH-UA-Platform-Version`) with mismatched values → worse than not sending them at all.
+## Reading Pages
 
-The general rule: if curl_cffi doesn't set a header for a given impersonate, do not invent values for it. Real Firefox doesn't send `Sec-CH-UA`; if you add it to a Firefox-impersonated request, you create the mismatch you were trying to avoid.
+Navigating to a protected page is what triggers the hardest scoring. The browser never navigates to one:
 
-The only header consistently worth setting manually is `Accept-Language`, because curl_cffi doesn't localize this.
-
-## IP Reputation: A Cost You Pay At Session Mint, Not Per Request
-
-For a target with strong protocol-level scoring, IP pool quality determines how expensive each **session mint** is — i.e. how often the homepage→category warmup gets blocked before producing a usable jar. It does **not** determine the steady-state success rate of warm-session requests, which is dominated by session trust.
-
-In practice, with a warm pool maintaining N pre-warmed sessions:
-
-- The IP reputation cost is paid once per mint, then amortized across the requests that session serves before retirement.
-- A cheap residential pool with a 50% mint success rate still ends up at 95%+ sustained throughput, because failed mints are retried at the maintainer layer and never reach the caller.
-- Without a pool, every request pays the cold-mint penalty. There IP reputation matters directly and the cheapest tiers do bottom out at the rates below.
-
-### Provider tiers — relevant for cold-mint cost, not sustained rate
-
-- **Cheapest tier ($1–2/GB):** rough pool with significant shared abuse history. ~30–50% mint success on Akamai Premier; viable when a warm pool absorbs the misses.
-- **Mid tier ($2–5/GB):** noticeably cleaner, 50–80% mint success. Less retry pressure on the maintainer.
-- **Premium tier ($4–10/GB):** curated against pre-flagged IPs, 80–95% mint success, but mandatory KYC and minimum spends. Worth it if you don't have a pool, or if your scrape volume makes cold mints the bottleneck.
-
-Benchmark a provider from the host that will run the scraper — gateways hand out different exit cohorts to different source networks — and keep the candidate out of the codebase until the numbers are in (see [Proxy Strategies](proxy-strategies.md)).
-
-### Sticky-session lifetime
-
-A session's exit IP must not change under its cookie jar. Ask the provider for a sticky window equal to the pool's session TTL: a 2-hour sticky session (`sessttl.120`) paired with a 2-hour pool TTL lets one warmed jar serve its request budget without the IP rotating mid-life. Verify that the gateway honours the requested value (some accept 120 minutes on ports whose documentation only mentions 30 — probe it: the control session rotates at the documented minute, the long one holds), and keep ±20% TTL jitter so long sessions do not expire synchronously.
-
-The request budget per session is smaller than the sticky window suggests. An unvalidated session (no server-validated `_abck` sensor) gets sticky-blocked around **19–20 cumulative requests**; retire at **12** to leave margin for multi-request legs and concurrent-worker races. Age rarely retires a session before its count does; the TTL is the safety net.
-
-Most rotating-residential providers offer sticky modes: session parameters in the username (`user-session-RANDOM-sessionduration-N`), per-port stickiness (a dedicated port range where each port is one sticky IP), or `sessid`/`sessttl` modifiers appended to the username (`user;sessid.X;sessttl.120`). Syntax differs; the model is the same.
-
-### IP cleanup heuristic
-
-When a sticky IP returns a 403, don't reuse it within the next hour. Akamai's per-IP score doesn't immediately recover, and burning more requests through a flagged IP only worsens the cluster signal for the same fingerprint+ASN combination.
-
-## Request Pattern: The Velocity + Cluster Gate
-
-The cluster-detection gate is the most counterintuitive of the three. Even with per-request IP rotation, 300 requests in 5 minutes from one proxy ASN, with the same TLS fingerprint, against the same URL template, trips Akamai's rate policy because the rate is keyed on `(ASN, fingerprint-hash, URL-template, time-window)`, not on the IP alone.
-
-### Pacing
-
-For a ~1,000-requests-per-day scraper:
-
-- **Serial is better than parallel.** Two concurrent workers trigger per-IP burst rules even though throughput-wise you don't need parallelism at this volume.
-- **Inter-request jitter of 10–60 seconds** on sequential batch paths. Uniform timing without jitter is detected as a botnet pattern.
-- **Spread across the target's business day** (12–18 hours). 24/7 continuous activity is itself a signal.
-- **Don't fire all daily traffic in one 5-minute burst.** Even at 1,000/day, a single nightly batch concentrates the cluster signal far more than the same volume spread over hours.
+1. The tab opens on a page of the target that carries **no challenge** — `robots.txt` is ideal (about 44 kB).
+2. Every page after that, search or detail, is a `fetch()` run inside that tab. It is same-origin, carries the browser's real TLS and HTTP/2 image, and sends the session's cookies.
+3. **Just before each fetch, the bot manager's cookies are deleted** (`bm_*`, `ak_*`, `_abck`). A request that carries the cookies set by a failed or partial challenge is refused; a request with none gets the free-page treatment again. The account cookies stay.
 
 ```python
-import random
-import time
+BOT_MANAGER_PREFIXES = ('bm_', 'ak_', '_abck')
 
-time.sleep(random.uniform(10.0, 60.0))
+FETCH_JS = '''(async () => {
+  const u = %s;
+  try {
+    const r = await fetch(u, {credentials: "include"});
+    return JSON.stringify({status: r.status, url: r.url, html: await r.text()});
+  } catch (e) {
+    try {
+      const m = await fetch(u, {credentials: "include", redirect: "manual"});
+      if (m.type === "opaqueredirect") return JSON.stringify({status: 302, url: u, html: ""});
+    } catch (e2) {}
+    return JSON.stringify({status: 0, url: "", html: "", error: String(e)});
+  }
+})()'''
+
+def fetch(browser, url):
+    for c in browser.call('Network.getCookies', urls=[ORIGIN])['cookies']:
+        if c['name'].startswith(BOT_MANAGER_PREFIXES):
+            browser.call('Network.deleteCookies', name=c['name'],
+                         domain=c['domain'], path=c.get('path') or '/')
+    return json.loads(browser.evaluate(FETCH_JS % json.dumps(url)))
 ```
 
-### Retry pacing
+An in-tab fetch cannot follow a redirect that leaves the origin. The second attempt with `redirect: "manual"` turns it into a 302 with no body, which on a search page is the sign-in wall, not a refused exit. Keep the two apart: one means the account cookies expired, the other means the exit or the identity is refused.
 
-When a request returns 403, immediately retrying against the same target with a new IP looks like a bot's retry loop. Sleep 30–120 s (random) before the retry, and after a site-level rate-limit page back off 60–120 s before the next pool checkout.
+### One browser serves about 15 pages
 
-### Cookie discard on 403
-
-If the session received bot-manager cookies before the 403, Akamai has flagged that session. Continued requests on the same session — even from a new IP — will fail. Retire the jar after any real block and start fresh; timeouts and proxy errors are not blocks and should not retire the jar.
-
-## Pool Architecture: Sustained Multi-Worker Operation
-
-The naive "fresh session per scrape" pattern pays the homepage→category warmup cost on every request and produces fingerprint+cookie trails that get flagged quickly. For sustained operation across a fleet — several web workers, cron jobs, batch backfills — a pre-warmed session pool is the right primitive.
-
-### The model
-
-Maintain a Redis-backed pool of N pre-warmed sessions (10–15 for a scraper serving both an interactive path and hourly sweeps). Each session carries:
-
-- A sticky proxy session for its whole life (2 h, matching the pool TTL)
-- A bot-manager cookie jar populated by a homepage → dwell → category warmup chain
-- The impersonate target it was minted with (every later request reuses it)
-- A per-session request counter — retire at 12 requests
-- A **jittered** TTL (`expires_at = created_at + TTL + uniform(0, TTL × 0.2)`) so a burst of mints doesn't expire synchronously
-
-Workers `LPOP` a session, do their work, then `RPUSH` it back on success or move it to a sick set on failure. A background maintainer keeps the pool topped up to target size.
-
-```
-pool:warm           LIST     session ids ready for use
-pool:sick           SET      session ids awaiting GC
-pool:session:{sid}  HASH     cookies_json, proxy_session, impersonate,
-                             created_at, expires_at, request_count, status
-pool:mint_lock      STRING   global mint serialization
-```
-
-### The warmup chain
+A single Chrome serves 16 to 17 pages this way before a page is refused; a new Chrome **on the same exit** serves again at once. So the browser is replaced every 15 pages, and also when a page is refused after the session has already served (that page is tried once more in the new browser). The new browser starts from the account cookies alone, with their latest values.
 
 ```python
-def mint(*, skip_category=False):
-    sid = uuid.uuid4().hex[:12]
-    proxy = sticky_proxy(sid, sessttl_min=120)
-    impersonate = pick_impersonate()                 # pinned probe winner
-    sess = make_session(impersonate, proxy)
-
-    r = sess.get(HOMEPAGE)                           # step 1
-    if r.status_code != 200:
-        raise BurnedSessionError(f"homepage_{r.status_code}")
-    if not any(c in sess.cookies for c in BOT_MANAGER_COOKIES):
-        raise BurnedSessionError("no_bot_manager_cookie")
-
-    if not skip_category:                            # step 2
-        time.sleep(random.uniform(1.5, 3.5))         # human dwell
-        sess.headers["Referer"] = HOMEPAGE
-        with sess.stream("GET", CATEGORY_URL) as r:  # cookies arrive in the headers
-            if r.status_code != 200:
-                raise BurnedSessionError(f"category_{r.status_code}")
-            read = 0
-            for chunk in r.iter_content(4096):
-                read += len(chunk)
-                if read >= 65_536:                   # ~64 KB is enough
-                    break
-
-    return {"sid": sid, "proxy_session": proxy, "impersonate": impersonate,
-            "cookies": dict(sess.cookies), "user_agent": sess.headers["User-Agent"],
-            "created_at": time.time()}
+def read(session, url):
+    if not session.started:
+        session.start()
+    elif session.pages >= PAGES_PER_BROWSER:        # 15
+        session.renew()                             # new Chrome, same exit, same identity
+    res = session.fetch(url)
+    if res['status'] == 403:
+        if not session.served:                      # refused on the very first page
+            pair_refused(session.system, session.major)
+            return {**res, 'spent': 'challenge_not_passed'}
+        session.renew()
+        res = session.fetch(url)
+        if res['status'] == 403:
+            return {**res, 'spent': 'session_spent'}
+    session.pages += 1
+    session.served += 1
+    return res
 ```
 
-Cap a mint at ~20 s. Any non-200 or missing cookie raises and the maintainer simply mints again on another sticky exit — the caller never sees the miss.
+A session is one exit IP, kept across a run for as long as it serves. A refused first page costs about 50 kB and 10 s; the run then asks for a new session on another exit.
 
-### Mint serialization across processes
+## What the Browser Announces
 
-`threading.Lock` is per-process. In a fleet of web workers plus a cron container, each process has its own lock — they can all mint simultaneously when the pool drains, and overshoot the target by N×.
+The container runs Linux; most residential exits do not. The browser therefore announces an identity, set with `Emulation.setUserAgentOverride` **before the first request**, and every part of it has to agree:
 
-Use a Redis-level lock with `SET pool:mint_lock 1 NX EX 30`. Acquire with a bounded wait (3 s), release in a `finally:` block:
+- User-Agent string, `navigator.platform`, and the client-hint metadata (`Sec-CH-UA` brands, platform, platform version, architecture, bitness).
+- The brand list, including the odd "Not A Brand" entry: its spelling, version and position are derived from the major version, as Chrome does it. A fixed brand list with a changed version number is a mismatch.
+- `Accept-Language` in the target's locale. A browser sending `en-US,en` to a French site through French exits passed on 0 exits of 22.
 
 ```python
-def mint_one(*, respect_ceiling: bool = False) -> str | None:
-    deadline = time.time() + 3.0
-    while time.time() < deadline:
-        if r.set(KEY_MINT_LOCK, '1', nx=True, ex=30):
-            break
-        time.sleep(0.1)
-    else:
-        return None  # contention timeout
-
-    try:
-        # Maintainer callers pass respect_ceiling=True so they no-op if
-        # another worker has already filled the pool. Hitchhiker callers
-        # (a real scrape waiting on a session) leave this False.
-        if respect_ceiling and r.llen(KEY_WARM) >= TARGET_SIZE:
-            return None
-        meta = mint()                                # homepage → dwell → category
-        store_session(meta)
-        r.rpush(KEY_WARM, meta['sid'])
-        return meta['sid']
-    finally:
-        r.delete(KEY_MINT_LOCK)
+def announced_identity(system: str, major: str) -> dict:
+    seed = int(major)
+    chars = (' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_')
+    odd = {'brand': f'Not{chars[seed % 11]}A{chars[(seed + 1) % 11]}Brand',
+           'version': ('8', '99', '24')[seed % 3]}
+    order = ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0))[seed % 6]
+    brands = [None, None, None]
+    brands[order[0]] = odd
+    brands[order[1]] = {'brand': 'Chromium', 'version': major}
+    brands[order[2]] = {'brand': 'Google Chrome', 'version': major}
+    in_ua, platform, name, version = {
+        'windows': ('Windows NT 10.0; Win64; x64', 'Win32', 'Windows', '19.0.0'),
+        'linux': ('X11; Linux x86_64', 'Linux x86_64', 'Linux',
+                  '.'.join(re.findall(r'\d+', os.uname().release)[:3])),
+    }[system]
+    return {
+        'userAgent': (f'Mozilla/5.0 ({in_ua}) AppleWebKit/537.36 '
+                      f'(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36'),
+        'platform': platform,
+        'userAgentMetadata': {
+            'brands': brands, 'platform': name, 'platformVersion': version,
+            'architecture': 'x86', 'model': '', 'mobile': False, 'bitness': '64'},
+    }
 ```
 
-The maintainer's iteration (every ~10 s) becomes a `while LLEN(warm) < target: mint_one(respect_ceiling=True)` loop that re-reads the count between mints.
+Two rules follow from the detection model:
 
-### Checkout drains stale entries
+- **The announced system is the system of the exit.** The proxy is asked for exits on that system (see [Proxy Strategies](proxy-strategies.md#device-targeted-exits)), by the same code that sets the announcement, so the two cannot drift apart.
+- **The announced version is a current one**: the newest released, or one of the few before it. The newest comes from the vendor's own release list, fetched when the image is built; nothing is pinned in the code.
 
-A checkout that pops one stale entry and gives up returns nothing under load: stale sessions accumulate at the head of the list while fresh ones sit at the tail, and callers fall through to the no-pool path while usable sessions exist. Bound the scan by the list length at call time and return the first fresh entry:
+## Rotating the Identity
+
+The identity is a pair: **(system, Chrome major version)**. The pairs form a fixed ring, walked one step each time the target refuses a new browser on its first page:
+
+```
+windows/N → windows/N-1 → … → windows/N-5 → linux/N → linux/N-1 → … → linux/N-5 → windows/N → …
+```
+
+`N` is the newest major released for Windows, read from the release list. The older ones are computed, so the ring moves forward by itself with each image build.
 
 ```python
-def checkout():
-    for _ in range(r.llen(KEY_WARM)):
-        sid = r.lpop(KEY_WARM)
-        if not sid:
-            return None                              # drained by a concurrent consumer
-        meta = load_session(sid)
-        if meta is None:
-            continue
-        if meta['request_count'] >= MAX_REQUESTS or time.time() >= meta['expires_at']:
-            mark_sick(sid, 'stale_on_checkout')
-            continue
-        return meta
-    return None
+SYSTEMS = ('windows', 'linux')
+ANNOUNCED_VERSIONS = 6
+_refused_pairs = 0
+_pair_lock = threading.Lock()
+
+def announced_pair() -> tuple[str, str]:
+    step = _refused_pairs % (len(SYSTEMS) * ANNOUNCED_VERSIONS)
+    return (SYSTEMS[step // ANNOUNCED_VERSIONS],
+            str(int(newest_major()) - step % ANNOUNCED_VERSIONS))
+
+def pair_refused(system: str, major: str) -> None:
+    global _refused_pairs
+    with _pair_lock:
+        if (system, major) != announced_pair():
+            return                       # an older session reporting a pair already left
+        _refused_pairs += 1
 ```
 
-### TTL jitter: avoid the synchronous expiration stampede
+How it behaves:
 
-When the pool's sessions are minted in a burst (after a deploy, after a Redis flush, or at cold boot), a uniform TTL means they all expire within seconds of each other. The pool drains faster than serial mints can refill, and concurrent requests fall through to the no-pool path → captcha cascade.
+- **A session keeps its pair for life**, browser renewals included. Changing the identity under a session that is serving would only break it.
+- **Only a first-page refusal moves the ring.** A refusal after the session has served is the browser's page budget, handled by a renewal on the same exit.
+- **One refusal moves one step, once.** Several sessions refused on the same pair move the ring a single step, because a report only counts while its pair is still the announced one.
+- **A refused first page is ambiguous**: the exit may be bad, or the identity may be flagged. The ring does not try to tell them apart. A wasted step costs one 50 kB page, and the pair comes round again.
+- **The state lives in the browser process** and starts at the newest Windows version on restart. Nothing is stored.
 
-Store a per-session jittered `expires_at` at mint time and verify staleness against it: ±20% jitter on a 7200 s TTL spreads expirations across a ~24-minute window. The maintainer keeps pace.
+In a typical hour the run opens on the current pair, is refused once or twice when that version has been flagged since the last run, and then reads all its pages on the next pair in a single session:
 
-### Pool-miss policy
-
-When `checkout()` returns None (pool empty), there are two paths:
-
-- **`fallback`** — skip the pool, run the scrape with a fresh un-warmed session. Fast, but a high block rate because the request has no jar to ride on.
-- **`inline_mint`** — block the caller for one mint cycle (~5–10 s), then proceed with a freshly-warmed session. Slower but reliable.
-
-Interactive / SLA-bound paths should default to `inline_mint`: a 5–10 s slow page beats a captcha error. Batch paths always inline-mint; the worker has nothing better to do.
-
-### Hitchhiker mints
-
-The dedicated category-page warmup costs bandwidth. When a real request is already waiting (pool was empty when the caller hit checkout), skip the synthetic category GET — the real scrape serves as the second warmup step:
-
-```python
-def execute_leg(scrape_call):
-    meta = checkout()
-    if meta is None:
-        mint_one(skip_category=True)            # hitchhiker: homepage only
-        meta = checkout()
-    return scrape_call(meta)
+```
+Chrome 160 on windows refused on a first page: new browsers announce Chrome 159 on windows
+Chrome 159 on windows refused on a first page: new browsers announce Chrome 158 on windows
+fetch session=… as=windows/158 status=200      (× 84)
 ```
 
-Cuts ~50% of warmup bandwidth on the hitchhiker path, and the session's URL sequence looks less synthetic. The maintainer's pre-fill keeps the full two-step chain.
+### Choosing the systems
 
-### Stream-aborted warmup
+A system belongs in the ring when three things hold:
 
-Akamai sets its cookies in the initial response headers. The full category-page body (often 1–2 MB) is wasted bandwidth on the warmup. Streaming the response and aborting after ~64 KB brings a mint from ~1.5 MB to ~150 KB on the wire. Proxy providers bill wire bytes — this directly cuts proxy spend. Akamai's documented HTTP/2 scoring is on request-side initialisation; no detection of response-side early close has been observed.
+1. **The proxy has enough exits on it.** For one country, Windows and Android pools are large, Linux is in the hundreds, macOS and iOS in the tens. A pool of forty addresses is exhausted within one run.
+2. **The exits pass when the announcement matches.** Windows exits pass on nearly every first page; Linux exits on about half, so each Linux step is more likely to be a wasted one.
+3. **The pages are the ones the parser reads.** Android exits pass, but they are served the mobile pages (about 760 kB against 280 kB, different markup). A mobile system joins the ring only with a parser for those pages.
 
-### Cookie roll-forward
+### What speeds up the flagging
 
-The session cookie rotates on most protected requests. On `return_session(success=True, cookies=live)`, persist the post-scrape cookie jar back into the session's hash so the next caller starts from the current server-side session state:
+Volume per identity. With a backfill running eight browsers in parallel next to the hourly sweep, a version is refused after ninety minutes to two hours, for every process that announces it. Each browser process has its own ring, so parallel workers spread over neighbouring versions by themselves once refusals start, but they still share the account and the proxy's ASN. Size parallel work with that in mind.
 
-```python
-def return_session(sid, success, cookies=None):
-    if not success:
-        mark_sick(sid)
-        return
-    if cookies:
-        r.hset(session_key(sid), 'cookies_json', json.dumps(cookies))
-    if r.hincrby(session_key(sid), 'request_count', 1) >= MAX_REQUESTS:
-        mark_sick(sid, 'exhausted')
-        return
-    r.rpush(KEY_WARM, sid)
-```
+## When the Endpoint Requires a Login
 
-Without roll-forward, sessions degrade as their stored cookies drift out of sync.
+Search endpoints sometimes sit behind a sign-in wall. A dedicated account's cookie jar passes it:
 
-### Retry budget per leg
+- The jar is stored centrally and handed to the browser at session start. The cookies the target refreshes are read back after each successful page and merged into the stored jar.
+- **Never store or replay the bot manager's cookies** with the jar. Stored `bm_*` values are refused on the first page.
+- Without a jar, nothing is fetched: there is no anonymous path to fall back to, and an anonymous attempt only burns exits.
+- The account itself is not what gets throttled. A person signed in to the same account reads the same pages normally while proxy exits are being refused.
 
-A scrape "leg" (one logical fetch, possibly several pages) runs through the pool with a small retry budget, and only one failure class earns a retry:
+## Knowing When to Stop
 
-- **Block page** (captcha / bot-manager deny): mark the session sick, back off, retry on another session.
-- **Site-level rate-limit page** (the target's own limiter, distinct from the bot manager): mark sick and sleep 60–120 s before the next checkout.
-- **Timeout, stall, or proxy error**: mark the session sick and stop — retrying a hung exit burns the deadline.
-- **Success**: return the session with rolled-forward cookies.
+Some hours the target refuses nearly every new browser whatever it announces. Spending the proxy on it is pointless, so a run has two limits:
 
-Classify a "success" with a tiny body (under ~5 KB for a page that is normally hundreds of KB) as a tarpit, not a success, and a response that took more than ~12 s as a stall.
+- **20 exits refused on their first page in a row** stop the run's remaining legs.
+- The same count **while the run has read no page yet** stops it as a failed probe. The next hourly run tries again.
 
-### Pre-warm at process boot
-
-A cron or batch process running outside the maintainer-running fleet starts with an empty (or stale) local view of the pool. The first scrapes serially trigger hitchhiker mints — a cold-start tax of ~5–10 s × N for the first N requests.
-
-Front-load it: call `prewarm_pool()` once synchronously at process start. The mint lock serializes globally with the worker fleet's maintainer, so there's no double-mint risk.
-
-### When the endpoint requires a login
-
-Targets sometimes move an endpoint behind a sign-in wall. A logged-in cookie jar passes it without the pool, but a single account must stay gentle: run that jar from **one stable IP** (no proxy rotation — the account's login is bound to it), pace it with a fixed delay of about 2 s between pages, and keep the warm pool for every path that does not need the identity.
-
-### Per-session telemetry
-
-Persist these fields on every scrape's metrics row:
-
-- `pool_sid` — which session served the request
-- `pool_request_index` — how many requests this session has handled
-- `pool_session_age_s` — wall-clock age at request time
-- `pool_status_after` — `alive` / `sick` / `no_pool` (fallback was used)
-
-Pool-wide gauges to graph: `LLEN warm` over time, `SCARD sick`, `TTL mint_lock` (>0 means a mint is in progress). Alert when the `no_pool` rate exceeds 1% — the pool is draining faster than the maintainer can refill, indicating the target size is too low or the TTL jitter is too narrow for the current burst pattern.
+A passing exit keeps passing, so once a session serves, the run stays on it.
 
 ## Block Detection
 
@@ -403,7 +247,7 @@ def detect_block(html):
     if 'Access Denied' in html and len(html) < 10_000:
         return 'access-denied'
     if 'Nous sommes' in html[:500]:
-        return 'nous-sommes'                     # locale-specific deny page
+        return 'nous-sommes'                     # locale-specific "sorry" page
     if 'pageError' in html or 'page-error' in html:
         return 'rate_limit'                      # the site's own limiter, not the bot manager
     if len(html) < 10_000 and re.search(r'Reference #\d+\.\w+', html):
@@ -417,41 +261,47 @@ def detect_block(html):
     return None
 ```
 
-The `len(html)` guards prevent false positives — a real results page is 500 KB+, block pages are typically <10 KB. Treat the site's own rate-limit page as its own class: it drives the 60–120 s cooldown in the pool layer, whereas a bot-manager deny retires the session.
+The `len(html)` guards prevent false positives: a real results page is hundreds of kB, a block page under 15 kB. Read the outcomes differently:
 
-### Bot scoring cookie classes
+| Outcome | Meaning | Reaction |
+|---|---|---|
+| 403 on a session's first page | exit or identity refused | move the ring one step, new session on another exit |
+| 403 after pages were served | this browser's page budget | new browser on the same exit, retry once |
+| 302 with no body | sign-in wall | the account jar expired: refresh it, do not rotate |
+| "Sorry" page with status 200 | the site's own limiter | back off and skip the leg; rotating does not help |
+| Timeout, proxy error | the exit | new exit; neither the identity nor the account is at fault |
 
-Akamai's `_abck` cookie encodes the session's bot-score state. The cookie value ends in a suffix that signals the current state:
+## Pacing
 
-- `~0~-1~-1~-1` after a successful sensor_data post = **valid**, stop submitting sensors
-- `~-1~-1~-1~-1` or `~0~-1~-1~-1` after a protected request = **invalidated**, the session has been downscored
-- No `_abck` at all = the path is on Bot Manager Standard, no JS-validated session required
+- **Serial, one session per run.** One browser at a time, a fixed delay of about 2 s between pages for the single account.
+- **Read less.** Sort by recency and stop a pass at the first page that shows nothing new; keep the full date-cursor sweep for one pass a day. The fewer pages an identity carries, the longer it lasts.
+- **Rotate the order of work each hour**, so a run cut short does not always starve the same leg.
 
-Tracking the `_abck` suffix class per response is the single most useful telemetry for understanding why a scraper is degrading.
+## Cost
 
-## Operational Telemetry
+About 430 kB of proxy data per page, because only the HTML goes through the proxy: images are disabled and the target's static host is fetched directly. A refused first page is about 50 kB. An hourly run of sixty to eighty pages is 11 to 20 MB.
 
-For a scraper running at scale, log the following per request to make degradations visible:
+## Staying Current
 
-- `session_id` and `session_age_seconds` — correlate burnt sticky IPs with their lifetime
-- `proxy_provider` and `proxy_country` — partition success rates per pool
-- `impersonate_target` — surface which fingerprint is currently winning vs losing
-- `_abck_suffix_class` — `valid` / `invalidated` / `unset` per response (when the path serves it)
-- `status` + response body length — needed to distinguish a real 200 from a 200-with-tarpit (Content Protector signature)
-- `request_count_in_session` — high block rates on requests N+1 of an aging session = the request budget is too high for the target's policy
+- The image build installs the newest stable Chrome and downloads the vendor's release list. Each of those steps starts by fetching the release index, so Docker's cache is invalidated exactly when a new release exists.
+- Updates arrive with a deploy. An image left unbuilt for weeks announces an old Chrome and passes less and less.
+- The count of versions in the ring and the list of systems are the only constants. Everything else follows the release list.
 
-Alert thresholds worth tuning:
+## Telemetry
 
-- 24 h success rate drops below 0.7× the 7-day average → Akamai rule rotation, run the impersonate probe
-- 403 rate within the first 5 minutes of a session exceeds 20% → current fingerprint is burned, rotate target
-- Mint failure rate jumps while the target answers 200 to a browser → check the cookie-name gate first, then the proxy
+Log one line per fetch with the session, the announced pair and the status, and one line per run:
 
-## When Pure HTTP Hits Its Ceiling
+- sessions opened, exits used, exit rotations
+- proxy kB (from the forwarder, wire bytes)
+- cookies refreshed into the jar
+- whether the run stopped early, and why (`20 exit addresses refused in a row`, `probe_refused`)
 
-Three signals indicate the pure-HTTP path can't be tuned further on a given target:
+The pair in the fetch line is what makes a flagged version visible: the 403s gather on one pair while the next one reads normally.
 
-1. The target serves `_abck` and rejects requests without a server-validated sensor_data POST (visible as: every protected-path response returns the `_abck=...~0~-1~-1~-1~-1` invalidated form, regardless of fingerprint or IP).
-2. The target ships Content Protector — symptoms include tarpitting (200 with slowed response body), deterministic 403 on a previously-mixed pattern, or first appearance of `sec-cpt` / `sbsd` cookies.
-3. Sustained success rate sits below 30% across multiple proxy providers, multiple impersonate targets, and multiple pacing strategies — meaning the gate isn't any of the variables you control.
+## What Does Not Work
 
-At that point the options are sensor_data forgery (paid APIs, or a self-hosted port of the open-source `akamai-v3-sensor-data-helper` encryption primitives plus a daily-updated payload generator) or migrating the cold-path requests to a stealth browser pool (Camoufox or Patchright). Both are significantly more expensive than the pure-HTTP path.
+- **Pure HTTP with TLS impersonation** on a tenant that requires the challenge: a handful of pages an hour at best.
+- **Warming a cookie jar and replaying it.** The bot manager's cookies do not carry trust forward on such a tenant; they get the request refused.
+- **Automation frameworks**, however stealthy the patches.
+- **Announcing a system the exit does not run**, or a single version for all traffic.
+- **Rotating the IP alone** against a flagged identity.

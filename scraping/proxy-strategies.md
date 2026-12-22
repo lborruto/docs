@@ -6,8 +6,8 @@ The proxy model is dictated by what the target's anti-bot layer binds trust to: 
 
 | | Rotating per request | Sticky per session | Sticky per cookie set |
 |--|---------------------|--------------------|-----------------------|
-| **Exit IP** | New IP every request | One IP for the life of one browser session (a few minutes, about a dozen pages) | One IP for the life of one clearance cookie set (25–30 min) |
-| **Trust anchor** | None -- the exit IP's reputation is judged on every request | The browser session itself: all of its requests leave from one address | A challenge cookie bound to the IP that solved it |
+| **Exit IP** | New IP every request | One IP for the life of one browser session, kept for as long as it serves pages | One IP for the life of one clearance cookie set (25–30 min) |
+| **Trust anchor** | None -- the exit IP's reputation is judged on every request | The browser session itself: all of its requests leave from one address, on a device that runs the system the browser announces | A challenge cookie bound to the IP that solved it |
 | **Typical protection** | Reputation-scored edges without an IP-bound cookie | Bot managers in front of pages read by a real browser (Akamai-style) | Challenge pages whose clearance cookie is IP-bound (Cloudflare) |
 | **Failure mode of the wrong model** | Sticky pins you to one flagged IP and blocks cascade | Rotating changes the address in the middle of a browser session | Rotating 403s on every fetch; a single fixed IP hits per-IP rate limits |
 | **Cost model** | Per GB (~$1–3/GB residential) | Per GB, plus provider sticky fee if any | Per GB |
@@ -34,7 +34,7 @@ Measured against a reputation-scored Cloudflare Enterprise edge, with one cookie
 
 ### 2. Sticky per session
 
-Use when the pages are read by a real browser. Every request of one browser session leaves from the same exit, and the next session takes a new one. The exit lives as long as the session, a few minutes and about a dozen pages, not hours.
+Use when the pages are read by a real browser. Every request of one browser session leaves from the same exit, and the next session takes a new one. The first page of a new session is a gamble (the exit may be refused); an exit that passed keeps passing, so the session holds it for the whole run.
 
 ```python
 import uuid
@@ -44,10 +44,10 @@ def sticky_proxy(base_user, password, host, port):
     sid = uuid.uuid4().hex[:12]
     return f"http://{base_user}-session-{sid}:{password}@{host}:{port}"
 
-proxy = sticky_proxy("user", "pw", "gate.provider.com", 8000)
-browser = start_browser(proxy=proxy)      # one browser session = one exit
-browser.open("https://target.example.com/search?q=test")
-# ... the session reads about 12 pages, then it is closed and the next one takes a new id
+proxy = sticky_proxy("user-country-fr", "pw", "gate.provider.com", 8000)
+session = start_session(proxy=proxy)      # one browser session = one exit
+session.read("https://target.example.com/search?q=test")
+# ... the session reads the run's pages; its browser is replaced every 15 pages, on the same id
 ```
 
 Operating rules:
@@ -55,8 +55,43 @@ Operating rules:
 - **One id per session, a new id for the next one.** Verify the gateway once with an IP-echo page: six consecutive ids returned six distinct residential addresses on four different operators, and each id kept its address.
 - **Put a small forwarder between the browser and the gateway.** It allows the target's own hosts and refuses everything else, so the browser's background traffic (updates, safe-browsing lists) never reaches the paid gateway. The target's static-asset host goes direct from the server; only pages go through the proxy. The forwarder counts the bytes it relays, which gives the real proxy usage of each run.
 - **A refused exit is dropped, never retried.** An exit refused on its first page stays refused; the next session takes a new id.
-- **Tell an isolated refusal from an episode.** In normal hours about one new session in ten is refused on its first page, and the next exit passes. During an episode, which can last hours, nearly every new session is refused whatever the exit, and changing exits only spends data. The run therefore stops early: before it has read any page, two refusals in a row end it and the next scheduled run tries again; once a page has been read, the limit is six in a row.
-- **Count refusals as a cost.** A refused first page still downloads about 225 kB, most of it the protection's own script. A fully refused hourly run cost about 1.4 MB with a limit of six and costs 0.4–0.5 MB with the early stop.
+- **The browser changes, the exit does not.** One browser has a page budget (about 15 pages); its replacement starts on the same id and serves again at once.
+- **Ask for exits on the system the browser announces** (below). On a target that checks it, this decides most first pages.
+- **Tell an isolated refusal from an episode.** In normal hours about one new session in ten is refused on its first page, and the next exit passes. During an episode, which can last hours, nearly every new session is refused whatever the exit, and changing exits only spends data. The run therefore has a limit: twenty exits refused on their first page in a row end it, and the next scheduled run tries again.
+- **Count refusals as a cost.** A refused first page is about 50 kB when the session opens on a light page of the target and reads by in-tab fetch (see [Bypassing Akamai](bypassing-akamai.md)); a fully refused hourly run costs about 1 MB.
+
+#### Device-targeted exits
+
+A residential exit is somebody's device, and the device runs a system. A bot manager that sees a browser announcing Windows arrive through a macOS exit refuses it: on the same Windows exits, a browser announcing Windows passed on 6 first pages of 6 and one announcing macOS on none.
+
+Gateways that expose the device type take it as one more token in the username:
+
+```
+user-country-fr-os-windows-session-<sid>
+```
+
+- **One piece of code picks the system, sets the browser's announcement and writes the token.** The configured proxy address carries no system; the component that launches the browser inserts it, replacing any system already there. Configuration and announcement can then never disagree.
+
+```python
+import re
+
+def exit_address(proxy: str, system: str) -> str:
+    """The proxy address, asking for exits on `system`."""
+    head, at, host = proxy.rpartition('@')
+    scheme, sep, credentials = head.partition('://')
+    user, colon, password = credentials.partition(':')
+    if not (at and sep and user):
+        return proxy
+    base, mark, session = user.partition('-session-')
+    base = re.sub(r'-os-[a-z]+', '', base)
+    return f'{scheme}{sep}{base}-os-{system}{mark}{session}{colon}{password}{at}{host}'
+```
+
+- **Check the pool size per system before relying on it.** For one country, Windows and Android pools are large, Linux is in the hundreds, macOS and iOS in the tens. Sixty exits asked from a pool of forty return the same addresses again.
+- **Pass rates differ per system.** With a matching announcement, Windows exits passed nearly every first page and Linux exits about half.
+- **Mobile exits get mobile pages.** An Android exit with an Android announcement passes, and is served the mobile site: pages about three times larger, different markup.
+- **Device targeting can exclude other options.** Some gateways do not offer their faster routing together with it. Copy the username the dashboard generates rather than composing it from the documentation.
+- **The system rotates with the browser version.** When the target starts refusing an identity, the pair (system, version) moves to the next one and the proxy token follows it.
 
 ### 3. Sticky per cookie set
 
@@ -111,6 +146,7 @@ Solver retries: rotate to a fresh sticky exit on each attempt (a proxy gateway e
 |-------------|-------|
 | Fresh cookies fetched from a different IP than the one that solved them return 403, while the same cookies on the solving IP return 200 | Sticky per cookie set |
 | The pages only render in a real browser, and a session's requests must all come from one address | Sticky per session |
+| A new browser session passes on exits of one device system and is refused on the others | Sticky per session, with exits on the system the browser announces |
 | Blocks look random, clear on an immediate retry, and correlate with the exit IP rather than with the cookies | Rotating per request |
 | The same IP returns 429 after a burst although the cookies are valid | Add IP diversity: more sticky sessions or rotate, never a single fixed IP |
 
@@ -121,7 +157,7 @@ Test the first row explicitly before building anything: solve once, replay throu
 Rotating residential gateways expose stickiness through the username or the port. Syntax varies by provider:
 
 - **Username modifiers** -- `user;sessid.X;sessttl.N` (N in minutes, semicolon-delimited). The gateway pins the exit IP to the session id for N minutes. Check the maximum honoured on the port you use; some gateways accept values well above the documented default (120 minutes has been verified on a gateway documenting 30).
-- **Session id in the username** -- `user-session-RANDOM`, one sticky IP per session id. Some gateways accept only letters and digits in the id, up to a fixed length: strip separators before sending it, and expect an opaque tunnel error (a 500 on CONNECT) when the syntax of another provider is used.
+- **Session id in the username** -- `user-session-RANDOM`, one sticky IP per session id, with the country and the device system as further tokens (`user-country-fr-os-windows-session-RANDOM`). Some gateways accept only letters and digits in the id, up to a fixed length: strip separators before sending it, and expect an opaque tunnel error (a 500 on CONNECT) when the syntax of another provider is used.
 - **Per-port stickiness** -- a dedicated port range where each port is one sticky IP for its lifetime.
 
 Use a random session id for within-process stickiness; use a deterministic one (for example a hash of an account id) when several processes must share one IP for the same identity.
@@ -170,7 +206,7 @@ Residential proxies bill wire bytes, and the response is already compressed on t
 - With a browser, turn images off and keep static assets off the proxy: the page HTML is what has to come through the paid exit.
 - Count bytes at your own forwarder, per run. A provider's dashboard gives a balance, not which job spent it.
 
-Measured per page through a browser session: a listing page is about 127 kB, a refused first page about 225 kB. An hourly sweep of the sold listings of three card games is about 14 MB per run, roughly 10 GB per month. For a challenge solver that drives a whole browser, an egress filter that only lets the target's hosts through brings one solve from 6–10 MB down to about 0.5 MB.
+Measured per page through a browser session: a search page is about 430 kB, a listing page about 127 kB, a refused first page about 50 kB. An hourly sweep of the sold listings of three card games is 11 to 20 MB per run, roughly 10 GB per month. For a challenge solver that drives a whole browser, an egress filter that only lets the target's hosts through brings one solve from 6–10 MB down to about 0.5 MB.
 
 Refusals belong in the estimate. A one-time backfill of 58,000 listing pages was estimated at 127 kB per page; with refused sessions counted it came out near 250 kB per page.
 
@@ -180,7 +216,7 @@ Gateways hand out different exit cohorts depending on the source IP that authent
 
 ## Evaluating a Provider
 
-Benchmark before integrating: throwaway scripts run from the deployment host, measuring how often a new session passes its first page and how many pages a session reads before it is refused. Measure over several days and alternate the candidates in the same minutes: when the target goes through a refusal episode, every provider, browser and exit fails together, and a one-evening comparison says more about the target than about the provider. Keep the candidate out of the codebase until the decision is made, and delete any credentials left on test hosts.
+Benchmark before integrating: throwaway scripts run from the deployment host, measuring how often a new session passes its first page and how many pages a session reads before it is refused. Measure per device system, and count the distinct addresses each system's pool really returns for your country. Measure over several days and alternate the candidates in the same minutes: when the target goes through a refusal episode, every provider, browser and exit fails together, and a one-evening comparison says more about the target than about the provider. Keep the candidate out of the codebase until the decision is made, and delete any credentials left on test hosts.
 
 ## The French ISP Proxy Problem
 

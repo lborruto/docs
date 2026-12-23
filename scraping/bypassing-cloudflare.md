@@ -40,7 +40,7 @@ One sick cookie set never blocks the rest of the fleet, and proactive retirement
 
 ## TLS Impersonation + Cookie Injection
 
-The fetch reuses `curl_cffi` like the Akamai path (see [Bypassing Akamai](bypassing-akamai.md)), with three additions: the sticky proxy the cookies were solved on, an impersonation target derived from the solver's User-Agent, and the cookies themselves:
+The fetch uses `curl_cffi`, which reproduces a real browser's TLS and HTTP/2 image, with three additions: the sticky proxy the cookies were solved on, an impersonation target derived from the solver's User-Agent, and the cookies themselves:
 
 ```python
 import re
